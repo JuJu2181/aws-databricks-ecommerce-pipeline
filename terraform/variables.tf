@@ -3,9 +3,9 @@
 # ---------------------------------------------------------------------------
 
 variable "project_name" {
-  description = "Name prefix for all resources"
+description = "Name prefix for all resources. NOTE: If this changes, update the IAM user inline policy Resource ARN in AWS Console (ecommerce-pipeline-iam-passrole)."
   type        = string
-  default     = "ecom-pipeline"
+  default     = "aws-databricks-ecom-pipeline"
 }
 
 variable "aws_region" {
