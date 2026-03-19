@@ -3,33 +3,58 @@
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC # 03 — Gold Layer: Aggregations
+# MAGIC # 03 — Gold Layer: Star Schema Dimensional Model
 # MAGIC
-# MAGIC **What is the Gold layer?**
-# MAGIC Gold is the *analytics-ready* layer — pre-aggregated tables optimised for dashboards,
-# MAGIC reports, and business queries. Where Silver is one clean row per transaction, Gold is
-# MAGIC one summarised row per business dimension (region, product, day).
+# MAGIC **Why dimensional modelling?**
+# MAGIC The Silver table is a clean, flat transaction log — one row per order. That's great for
+# MAGIC storage and auditing, but it's not optimised for analytics queries. Dimensional modelling
+# MAGIC restructures the same data into a **Star Schema** that makes business queries faster,
+# MAGIC clearer, and more maintainable.
 # MAGIC
-# MAGIC **Think of it like this:**
-# MAGIC - Bronze = raw receipt tape
-# MAGIC - Silver = cleaned, itemised spreadsheet
-# MAGIC - Gold = management summary report
+# MAGIC **Star Schema vs Snowflake Schema — which one here?**
+# MAGIC - **Star**: One fact table surrounded by flat dimension tables (single join per dimension)
+# MAGIC - **Snowflake**: Dimensions further normalised into sub-dimensions (e.g. Product → Category)
 # MAGIC
-# MAGIC **What this notebook builds — three Gold tables:**
+# MAGIC We use **Star Schema** because:
+# MAGIC - Our dimensions are naturally flat (region has no sub-regions worth breaking out)
+# MAGIC - `category` is just an attribute of `product`, not an independent entity with extra attributes
+# MAGIC - Star queries need fewer JOINs — simpler SQL in the semantic layer
+# MAGIC - Industry standard for analytics/BI use cases at this scale
 # MAGIC
-# MAGIC | Table | Grain | Key Metric |
-# MAGIC |---|---|---|
-# MAGIC | `gold_sales_by_region` | One row per region | Total revenue, order count, avg order value |
-# MAGIC | `gold_sales_by_product` | One row per product + category | Revenue, units sold, rank |
-# MAGIC | `gold_daily_revenue` | One row per calendar day | Daily revenue + 7-day rolling average |
+# MAGIC **What this notebook builds:**
+# MAGIC
+# MAGIC ```
+# MAGIC                   ┌─────────────┐
+# MAGIC                   │  dim_date   │
+# MAGIC                   │  (date_key) │
+# MAGIC                   └──────┬──────┘
+# MAGIC                          │
+# MAGIC ┌──────────────┐   ┌─────┴──────┐   ┌───────────────┐
+# MAGIC │ dim_customer │───│ fact_orders│───│  dim_product  │
+# MAGIC │(customer_id) │   │            │   │ (product_key) │
+# MAGIC └──────────────┘   └─────┬──────┘   └───────────────┘
+# MAGIC                          │
+# MAGIC                   ┌──────┴──────┐
+# MAGIC                   │ dim_region  │
+# MAGIC                   │(region_key) │
+# MAGIC                   └─────────────┘
+# MAGIC ```
+# MAGIC
+# MAGIC **Dimension tables** (one row per unique entity):
+# MAGIC - `dim_date` — calendar attributes for every date in the data
+# MAGIC - `dim_customer` — one row per customer (latest masked version)
+# MAGIC - `dim_product` — one row per product with surrogate key
+# MAGIC - `dim_region` — one row per region with surrogate key
+# MAGIC
+# MAGIC **Fact table** (one row per transaction, FK references to each dim):
+# MAGIC - `fact_orders` — measures (revenue, quantity, price) + foreign keys
 # MAGIC
 # MAGIC **Key concepts you'll learn:**
-# MAGIC - `groupBy().agg()` — the PySpark equivalent of SQL `GROUP BY`
-# MAGIC - `Window` functions for rankings and rolling calculations
-# MAGIC - `F.sum()`, `F.count()`, `F.avg()`, `F.round()` — aggregate functions
-# MAGIC - `F.date_trunc()` — truncate a timestamp to day/week/month
-# MAGIC - Writing multiple Gold tables in one notebook
-# MAGIC - Registering tables as SQL views for the dashboard notebook
+# MAGIC - Surrogate keys — integer PKs that Spark generates, independent of source data
+# MAGIC - Natural keys vs surrogate keys — and why we use surrogates in the fact table
+# MAGIC - Degenerate dimensions — attributes kept directly in the fact table (e.g. `status`)
+# MAGIC - Pre-computed measures — adding `revenue = price * quantity` to the fact table
+# MAGIC - Referential integrity checks — validating FK relationships programmatically
 
 # COMMAND ----------
 
@@ -44,30 +69,24 @@ from pyspark.sql import Window
 # Source — the cleaned Silver table
 SILVER_TABLE_NAME = "silver_transactions"
 
-# Gold table names — one per aggregation
-GOLD_REGION_TABLE   = "gold_sales_by_region"
-GOLD_PRODUCT_TABLE  = "gold_sales_by_product"
-GOLD_DAILY_TABLE    = "gold_daily_revenue"
+# Dimension table names
+DIM_DATE_TABLE     = "dim_date"
+DIM_CUSTOMER_TABLE = "dim_customer"
+DIM_PRODUCT_TABLE  = "dim_product"
+DIM_REGION_TABLE   = "dim_region"
 
-print("Gold layer configuration:")
+# Fact table name
+FACT_ORDERS_TABLE  = "fact_orders"
+
+print("Dimensional model configuration:")
 print(f"  Source  : {SILVER_TABLE_NAME}")
-print(f"  Targets : {GOLD_REGION_TABLE}, {GOLD_PRODUCT_TABLE}, {GOLD_DAILY_TABLE}")
+print(f"  Dims    : {DIM_DATE_TABLE}, {DIM_CUSTOMER_TABLE}, {DIM_PRODUCT_TABLE}, {DIM_REGION_TABLE}")
+print(f"  Fact    : {FACT_ORDERS_TABLE}")
 
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Step 2: Load Silver Data
-# MAGIC
-# MAGIC We read the entire Silver table as the input for all three Gold aggregations.
-# MAGIC It's a single read — we reuse `df_silver` for all three `groupBy` operations below.
-# MAGIC
-# MAGIC **Why read Silver and not Bronze for Gold?**
-# MAGIC Gold always reads from Silver, never from Bronze. If you read Bronze:
-# MAGIC - Duplicates would inflate revenue numbers
-# MAGIC - Malformed timestamps would break date truncation
-# MAGIC - Raw PII would leak into analytics tables
-# MAGIC
-# MAGIC Silver already solved all of those problems.
+# MAGIC ## Step 2: Read Silver Data
 
 # COMMAND ----------
 
@@ -78,253 +97,357 @@ print(f"Columns          : {df_silver.columns}")
 
 # COMMAND ----------
 
-# Quick sanity check — confirm key columns have no nulls before aggregating
-for col in ["order_id", "region", "product", "category", "price", "quantity", "timestamp"]:
-    null_count = df_silver.filter(F.col(col).isNull()).count()
-    print(f"  {col:15s} null count: {null_count}")
+# MAGIC %md
+# MAGIC ## Step 3: Build dim_date
+# MAGIC
+# MAGIC **What is a date dimension?**
+# MAGIC A date dimension is the most universal dimension in any data warehouse. Instead of
+# MAGIC storing raw timestamps in the fact table and computing date parts in every query,
+# MAGIC we pre-compute all calendar attributes once here. Any query that needs "revenue by
+# MAGIC month" or "orders on weekends" can just join to dim_date and filter — no date
+# MAGIC arithmetic needed in the query itself.
+# MAGIC
+# MAGIC **date_key design:** We use `YYYYMMDD` as an integer (e.g. `20260319`).
+# MAGIC This is a standard pattern — it's readable, sortable, and joins efficiently.
+# MAGIC
+# MAGIC **`F.date_trunc("day", col)`** — strips the time component from a timestamp,
+# MAGIC leaving only the date part. Used to group all orders from the same day together.
+
+# COMMAND ----------
+
+df_dim_date = (
+    df_silver
+    # Extract just the date part (strip time) from each transaction's timestamp
+    .select(F.date_trunc("day", F.col("timestamp")).alias("order_date"))
+    .distinct()
+    # date_key: YYYYMMDD as integer — compact, sortable, human-readable
+    .withColumn("date_key",      F.date_format("order_date", "yyyyMMdd").cast("int"))
+    # Calendar attributes — pre-computed so queries are simple
+    .withColumn("day_of_week_num", F.dayofweek("order_date"))           # 1=Sun, 7=Sat
+    .withColumn("day_name",        F.date_format("order_date", "EEEE")) # "Monday" etc.
+    .withColumn("day_of_month",    F.dayofmonth("order_date"))
+    .withColumn("week_of_year",    F.weekofyear("order_date"))
+    .withColumn("month_num",       F.month("order_date"))
+    .withColumn("month_name",      F.date_format("order_date", "MMMM"))
+    .withColumn("quarter",         F.quarter("order_date"))
+    .withColumn("year",            F.year("order_date"))
+    # Boolean flag — easy weekend vs weekday filtering
+    .withColumn("is_weekend",
+        F.when(F.dayofweek("order_date").isin(1, 7), True).otherwise(False)
+    )
+    .select(
+        "date_key", "order_date", "day_of_week_num", "day_name",
+        "day_of_month", "week_of_year", "month_num", "month_name",
+        "quarter", "year", "is_weekend"
+    )
+    .orderBy("date_key")
+)
+
+print(f"dim_date rows: {df_dim_date.count()}")
+df_dim_date.show(5, truncate=False)
+
+# COMMAND ----------
+
+# Write dim_date — overwrite each run (SCD Type 1: always keep latest snapshot)
+(
+    df_dim_date
+    .write.format("delta")
+    .mode("overwrite").option("overwriteSchema", "true")
+    .saveAsTable(DIM_DATE_TABLE)
+)
+print(f"Written: {DIM_DATE_TABLE}")
 
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Step 3: Gold Table 1 — Sales by Region
+# MAGIC ## Step 4: Build dim_customer
 # MAGIC
-# MAGIC **What this answers:** Which geographic regions drive the most revenue?
+# MAGIC **What is a surrogate key?**
+# MAGIC In dimensional modelling, dimension tables use a *surrogate key* — an integer primary
+# MAGIC key generated by the pipeline, independent of the source system's ID. This insulates
+# MAGIC the fact table from changes in the source system's ID scheme.
 # MAGIC
-# MAGIC **Columns produced:**
-# MAGIC - `region` — US-East, US-West, EU-West, EU-Central, APAC
-# MAGIC - `total_revenue` — sum of (price × quantity) across all orders in that region
-# MAGIC - `order_count` — total number of orders
-# MAGIC - `avg_order_value` — revenue / order_count (how much each order is worth on average)
-# MAGIC - `revenue_share_pct` — what % of total revenue this region contributes
+# MAGIC **For dim_customer:** our `customer_id` (1000–9999) is already a stable integer, so it
+# MAGIC serves as both the natural key and the surrogate key. In a real system you'd generate
+# MAGIC a fresh surrogate, but re-using a clean integer natural key is an accepted shortcut.
 # MAGIC
-# MAGIC **`groupBy("region").agg(...)`** — groups all rows with the same region value together,
-# MAGIC then applies the aggregate functions to each group independently.
+# MAGIC **SCD Type 1 strategy:** If a customer_id appeared across multiple batches (the same
+# MAGIC customer bought again), we keep only the most recently ingested version of their
+# MAGIC masked name and hashed email. This is Slowly Changing Dimension Type 1 — overwrite.
 
 # COMMAND ----------
 
-# First compute total revenue across ALL regions — needed for the percentage column
-total_revenue_all = df_silver.agg(
-    F.sum(F.col("price") * F.col("quantity")).alias("total")
-).collect()[0]["total"]
+# Window: for each customer_id, rank records by ingestion time (newest = rank 1)
+customer_window = Window.partitionBy("customer_id").orderBy(F.col("_ingested_at").desc())
 
-print(f"Total revenue across all regions: ${total_revenue_all:,.2f}")
-
-# COMMAND ----------
-
-df_gold_region = (
+df_dim_customer = (
     df_silver
-    .groupBy("region")
-    .agg(
-        # Sum of price × quantity = revenue for this region
-        F.round(F.sum(F.col("price") * F.col("quantity")), 2).alias("total_revenue"),
-        # Count of distinct orders
-        F.count("order_id").alias("order_count"),
-        # Average revenue per order
-        F.round(F.avg(F.col("price") * F.col("quantity")), 2).alias("avg_order_value"),
-    )
-    # Add revenue share — what % of total revenue does this region contribute
+    .select("customer_id", "customer_name", "email", "_ingested_at")
+    # Keep only the most recent record per customer (SCD Type 1)
+    .withColumn("_rank", F.row_number().over(customer_window))
+    .filter(F.col("_rank") == 1)
+    .drop("_rank", "_ingested_at")
+    .orderBy("customer_id")
+)
+
+print(f"dim_customer rows: {df_dim_customer.count()}")
+df_dim_customer.show(5, truncate=False)
+
+# COMMAND ----------
+
+(
+    df_dim_customer
+    .write.format("delta")
+    .mode("overwrite").option("overwriteSchema", "true")
+    .saveAsTable(DIM_CUSTOMER_TABLE)
+)
+print(f"Written: {DIM_CUSTOMER_TABLE}")
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## Step 5: Build dim_product
+# MAGIC
+# MAGIC **Surrogate key generation with `row_number()`:**
+# MAGIC Products don't have a numeric ID in the source data — they're identified only by name.
+# MAGIC We generate an integer surrogate key using `row_number()` over an alphabetically
+# MAGIC ordered window. This makes the product_key stable across runs (same product always
+# MAGIC gets the same key, as long as no new products are introduced).
+# MAGIC
+# MAGIC **Note on category:** `category` is an *attribute* of `product` here — every time a
+# MAGIC product appears, it always has the same category. We keep it in dim_product rather
+# MAGIC than creating a separate dim_category because adding another table and another JOIN
+# MAGIC only makes sense if category had its own attributes (e.g. department manager, margin
+# MAGIC target). Our category is just a label — it belongs in dim_product. This is the
+# MAGIC deliberate choice that keeps our schema a *star* not a *snowflake*.
+
+# COMMAND ----------
+
+# Order by product name to get stable, deterministic surrogate keys across runs
+product_window = Window.orderBy("product")
+
+df_dim_product = (
+    df_silver
+    .select("product", "category")
+    .distinct()
+    .withColumn("product_key", F.row_number().over(product_window))  # surrogate key
+    .select("product_key", "product", "category")
+    .orderBy("product_key")
+)
+
+print(f"dim_product rows: {df_dim_product.count()}")
+df_dim_product.show(truncate=False)
+
+# COMMAND ----------
+
+(
+    df_dim_product
+    .write.format("delta")
+    .mode("overwrite").option("overwriteSchema", "true")
+    .saveAsTable(DIM_PRODUCT_TABLE)
+)
+print(f"Written: {DIM_PRODUCT_TABLE}")
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## Step 6: Build dim_region
+# MAGIC
+# MAGIC Simple dimension — 5 regions, each with a surrogate key. In a real-world system this
+# MAGIC table might also include region attributes like `country`, `currency`, `timezone`, or
+# MAGIC `data_residency_zone` (for GDPR compliance). We keep it minimal for now but the
+# MAGIC surrogate key means you can add those attributes later without changing the fact table.
+
+# COMMAND ----------
+
+region_window = Window.orderBy("region")
+
+df_dim_region = (
+    df_silver
+    .select("region")
+    .distinct()
+    .withColumn("region_key", F.row_number().over(region_window))  # surrogate key
+    .select("region_key", "region")
+    .orderBy("region_key")
+)
+
+print(f"dim_region rows: {df_dim_region.count()}")
+df_dim_region.show(truncate=False)
+
+# COMMAND ----------
+
+(
+    df_dim_region
+    .write.format("delta")
+    .mode("overwrite").option("overwriteSchema", "true")
+    .saveAsTable(DIM_REGION_TABLE)
+)
+print(f"Written: {DIM_REGION_TABLE}")
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## Step 7: Build fact_orders
+# MAGIC
+# MAGIC **What goes in a fact table?**
+# MAGIC A fact table contains:
+# MAGIC - **Foreign keys** — integer references to each dimension (not the name/label, just the key)
+# MAGIC - **Measures** — numeric values you aggregate (revenue, quantity, price)
+# MAGIC - **Degenerate dimensions** — low-cardinality attributes that don't warrant their own
+# MAGIC   dimension table (here: `status` — only 3 values, no extra attributes)
+# MAGIC - **Audit columns** — `_ingested_at`, `_batch_id` from Silver for lineage
+# MAGIC
+# MAGIC **What does NOT go in the fact table:**
+# MAGIC - Text labels like `"US-East"` or `"Wireless Headphones"` — those live in dims
+# MAGIC - PII like email or customer_name — those are in dim_customer
+# MAGIC - Redundant columns that can be derived by joining to a dim
+# MAGIC
+# MAGIC **`revenue` as a pre-computed measure:**
+# MAGIC `price × quantity` is computed here and stored as `revenue`. This is intentional —
+# MAGIC it's a measure, not a derivation. Storing it avoids computing a multiplication on
+# MAGIC every query and makes the semantic layer cleaner.
+# MAGIC
+# MAGIC **Build process:** join Silver with each dimension table to resolve natural keys
+# MAGIC (e.g. `"US-East"`) into surrogate keys (e.g. `3`), then keep only the required columns.
+
+# COMMAND ----------
+
+# Re-read dims from the tables we just wrote — ensures we use committed data
+df_prod = spark.read.table(DIM_PRODUCT_TABLE).select("product_key", "product")
+df_reg  = spark.read.table(DIM_REGION_TABLE).select("region_key", "region")
+
+df_fact_orders = (
+    df_silver
+    # Join product dimension: resolve product name → product_key
+    .join(df_prod, on="product", how="left")
+    # Join region dimension: resolve region name → region_key
+    .join(df_reg,  on="region",  how="left")
+    # Compute date_key from the timestamp (YYYYMMDD integer, matches dim_date.date_key)
     .withColumn(
-        "revenue_share_pct",
-        F.round((F.col("total_revenue") / total_revenue_all) * 100, 1)
+        "date_key",
+        F.date_format(F.date_trunc("day", F.col("timestamp")), "yyyyMMdd").cast("int")
     )
-    # Sort by revenue descending — highest revenue region first
-    .orderBy(F.col("total_revenue").desc())
-)
-
-print("Gold — Sales by Region:")
-df_gold_region.show(truncate=False)
-
-# COMMAND ----------
-
-# Write to Gold managed table — overwrite because this is a full recalculation
-# Gold tables use overwrite (not append) — they are always recomputed from Silver
-(
-    df_gold_region
-    .write
-    .format("delta")
-    .mode("overwrite")               # Gold is recomputed each run, not appended to
-    .option("overwriteSchema", "true")
-    .saveAsTable(GOLD_REGION_TABLE)
-)
-
-print(f"Written: {GOLD_REGION_TABLE}")
-
-# COMMAND ----------
-
-# MAGIC %md
-# MAGIC ## Step 4: Gold Table 2 — Sales by Product
-# MAGIC
-# MAGIC **What this answers:** Which products and categories sell the most units and revenue?
-# MAGIC
-# MAGIC **Columns produced:**
-# MAGIC - `product`, `category`
-# MAGIC - `total_revenue` — sum of price × quantity for this product
-# MAGIC - `units_sold` — total quantity sold
-# MAGIC - `order_count` — number of orders containing this product
-# MAGIC - `avg_unit_price` — average selling price
-# MAGIC - `revenue_rank` — 1 = highest revenue product
-# MAGIC
-# MAGIC **`row_number().over(window)`** — assigns a sequential rank to each row.
-# MAGIC Here we use it to rank products by revenue so the dashboard can show a Top 10 list.
-
-# COMMAND ----------
-
-# Window for ranking products by revenue — no partition (rank across ALL products)
-rank_window = Window.orderBy(F.col("total_revenue").desc())
-
-df_gold_product = (
-    df_silver
-    .groupBy("product", "category")
-    .agg(
-        F.round(F.sum(F.col("price") * F.col("quantity")), 2).alias("total_revenue"),
-        F.sum("quantity").alias("units_sold"),
-        F.count("order_id").alias("order_count"),
-        F.round(F.avg("price"), 2).alias("avg_unit_price"),
+    # Pre-compute revenue measure: price × quantity
+    .withColumn("revenue", F.round(F.col("price") * F.col("quantity"), 2))
+    # Select only fact table columns — drop redundant text labels (now in dims)
+    .select(
+        "order_id",      # natural key — kept for debugging and deduplication
+        "customer_id",   # FK → dim_customer (also natural key here)
+        "product_key",   # FK → dim_product  (surrogate)
+        "region_key",    # FK → dim_region   (surrogate)
+        "date_key",      # FK → dim_date     (YYYYMMDD integer)
+        "quantity",      # measure
+        "price",         # measure (unit price)
+        "revenue",       # measure (pre-computed: price × quantity)
+        "status",        # degenerate dimension — kept in fact, no separate dim needed
+        "_ingested_at",  # audit: when this record entered the pipeline
+        "_batch_id",     # audit: which API call produced this record
     )
-    # Add revenue rank — useful for Top 10 / Top 5 queries in the dashboard
-    .withColumn("revenue_rank", F.row_number().over(rank_window))
-    .orderBy("revenue_rank")
 )
 
-print("Gold — Sales by Product (Top 10):")
-df_gold_product.show(10, truncate=False)
+print(f"fact_orders rows: {df_fact_orders.count()}")
+print(f"(Should equal Silver: {df_silver.count()})")
+df_fact_orders.show(5, truncate=False)
 
 # COMMAND ----------
 
 (
-    df_gold_product
-    .write
-    .format("delta")
-    .mode("overwrite")
-    .option("overwriteSchema", "true")
-    .saveAsTable(GOLD_PRODUCT_TABLE)
+    df_fact_orders
+    .write.format("delta")
+    .mode("overwrite").option("overwriteSchema", "true")
+    .saveAsTable(FACT_ORDERS_TABLE)
 )
-
-print(f"Written: {GOLD_PRODUCT_TABLE}")
+print(f"Written: {FACT_ORDERS_TABLE}")
 
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Step 5: Gold Table 3 — Daily Revenue
+# MAGIC ## Step 8: Referential Integrity Checks
 # MAGIC
-# MAGIC **What this answers:** How does revenue trend over time? What's the 7-day rolling average?
+# MAGIC In a relational database, foreign key constraints enforce that every FK in the fact
+# MAGIC table points to a valid row in the dimension table. Delta Lake doesn't enforce FK
+# MAGIC constraints automatically (neither does most distributed storage), so we validate
+# MAGIC manually. These checks catch bugs in the dimensional model build logic.
 # MAGIC
-# MAGIC **Columns produced:**
-# MAGIC - `order_date` — the calendar date (timestamp truncated to day)
-# MAGIC - `daily_revenue` — total revenue for that day
-# MAGIC - `order_count` — number of orders placed that day
-# MAGIC - `rolling_7d_avg` — average daily revenue over the preceding 7 days (smooths spikes)
-# MAGIC
-# MAGIC **`F.date_trunc("day", col)`** — strips the time portion from a timestamp, leaving only
-# MAGIC the date. `2026-03-19T14:32:00` → `2026-03-19T00:00:00`. This groups all transactions
-# MAGIC from the same day into one row.
-# MAGIC
-# MAGIC **Rolling window:** `Window.orderBy("order_date").rowsBetween(-6, 0)` means:
-# MAGIC "for each row, look at the current row and the 6 rows before it" — that's 7 rows total,
-# MAGIC i.e. a 7-day window.
+# MAGIC **What we're checking:**
+# MAGIC - No null foreign keys in fact_orders → every transaction must be joinable to every dim
+# MAGIC - No orphan keys → fact FKs that have no matching row in the dim (would return nulls on join)
+# MAGIC - Row count equality → fact_orders must have the same count as Silver (no rows lost in joins)
 
 # COMMAND ----------
 
-# Window for the 7-day rolling average — ordered by date, looking back 6 rows
-rolling_window = (
-    Window
-    .orderBy(F.col("order_date").cast("long"))  # cast to long for range arithmetic
-    .rowsBetween(-6, 0)                          # current day + 6 days before = 7 days
-)
+df_fact = spark.read.table(FACT_ORDERS_TABLE)
+df_date = spark.read.table(DIM_DATE_TABLE)
+df_cust = spark.read.table(DIM_CUSTOMER_TABLE)
 
-df_gold_daily = (
-    df_silver
-    # Truncate timestamp to day — groups all same-day transactions together
-    .withColumn("order_date", F.date_trunc("day", F.col("timestamp")))
-    .groupBy("order_date")
-    .agg(
-        F.round(F.sum(F.col("price") * F.col("quantity")), 2).alias("daily_revenue"),
-        F.count("order_id").alias("order_count"),
-    )
-    .orderBy("order_date")
-    # Add rolling 7-day average — useful for trend lines in the dashboard
-    .withColumn(
-        "rolling_7d_avg",
-        F.round(F.avg("daily_revenue").over(rolling_window), 2)
-    )
-)
+print("=" * 55)
+print("  REFERENTIAL INTEGRITY REPORT")
+print("=" * 55)
 
-print("Gold — Daily Revenue (last 10 days shown):")
-df_gold_daily.orderBy(F.col("order_date").desc()).show(10, truncate=False)
+# 1. Null FK checks
+for col_name in ["product_key", "region_key", "date_key", "customer_id"]:
+    null_count = df_fact.filter(F.col(col_name).isNull()).count()
+    status = "✅" if null_count == 0 else f"❌  {null_count} nulls"
+    print(f"  {col_name:15s} null FKs  : {status}")
 
-# COMMAND ----------
+# 2. Orphan key checks — FKs in fact that don't exist in the dim
+dim_product_keys = [r.product_key for r in spark.read.table(DIM_PRODUCT_TABLE).select("product_key").collect()]
+dim_region_keys  = [r.region_key  for r in spark.read.table(DIM_REGION_TABLE).select("region_key").collect()]
+dim_date_keys    = [r.date_key    for r in df_date.select("date_key").collect()]
 
-(
-    df_gold_daily
-    .write
-    .format("delta")
-    .mode("overwrite")
-    .option("overwriteSchema", "true")
-    .saveAsTable(GOLD_DAILY_TABLE)
-)
+orphan_product = df_fact.filter(~F.col("product_key").isin(dim_product_keys)).count()
+orphan_region  = df_fact.filter(~F.col("region_key").isin(dim_region_keys)).count()
+orphan_date    = df_fact.filter(~F.col("date_key").isin(dim_date_keys)).count()
 
-print(f"Written: {GOLD_DAILY_TABLE}")
+print(f"  product_key    orphans  : {'✅' if orphan_product == 0 else f'❌  {orphan_product}'}")
+print(f"  region_key     orphans  : {'✅' if orphan_region == 0 else f'❌  {orphan_region}'}")
+print(f"  date_key       orphans  : {'✅' if orphan_date == 0 else f'❌  {orphan_date}'}")
+
+# 3. Row count equality
+silver_count = df_silver.count()
+fact_count   = df_fact.count()
+print(f"\n  Silver rows     : {silver_count}")
+print(f"  fact_orders rows: {fact_count}  {'✅' if silver_count == fact_count else '❌ MISMATCH'}")
+print("=" * 55)
 
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Step 6: Verify All Three Gold Tables
-
-# COMMAND ----------
-
-for table in [GOLD_REGION_TABLE, GOLD_PRODUCT_TABLE, GOLD_DAILY_TABLE]:
-    count = spark.read.table(table).count()
-    print(f"  {table:30s}: {count} rows")
-
-# COMMAND ----------
-
-# MAGIC %md
-# MAGIC ## Step 7: Cross-Check — Gold Revenue Must Match Silver Revenue
+# MAGIC ## Step 9: Schema Summary
 # MAGIC
-# MAGIC This is a critical data quality check. The total revenue in each Gold table must
-# MAGIC equal the total revenue in Silver (they're all derived from the same source).
-# MAGIC If the numbers don't match, something is wrong with the aggregation logic.
+# MAGIC Quick reference of what was built.
 
 # COMMAND ----------
 
-silver_total = df_silver.agg(
-    F.round(F.sum(F.col("price") * F.col("quantity")), 2).alias("total")
-).collect()[0]["total"]
+# MAGIC %sql
+# MAGIC -- Show all Gold tables created in this notebook
+# MAGIC SHOW TABLES LIKE 'dim_*';
 
-region_total = spark.read.table(GOLD_REGION_TABLE).agg(
-    F.round(F.sum("total_revenue"), 2).alias("total")
-).collect()[0]["total"]
+# COMMAND ----------
 
-product_total = spark.read.table(GOLD_PRODUCT_TABLE).agg(
-    F.round(F.sum("total_revenue"), 2).alias("total")
-).collect()[0]["total"]
-
-daily_total = spark.read.table(GOLD_DAILY_TABLE).agg(
-    F.round(F.sum("daily_revenue"), 2).alias("total")
-).collect()[0]["total"]
-
-print("=" * 50)
-print("  GOLD LAYER — CROSS-CHECK REPORT")
-print("=" * 50)
-print(f"  Silver total revenue       : ${silver_total:>12,.2f}")
-print(f"  Gold (by region) total     : ${region_total:>12,.2f}  {'✅' if abs(silver_total - region_total) < 1 else '❌ MISMATCH'}")
-print(f"  Gold (by product) total    : ${product_total:>12,.2f}  {'✅' if abs(silver_total - product_total) < 1 else '❌ MISMATCH'}")
-print(f"  Gold (daily) total         : ${daily_total:>12,.2f}  {'✅' if abs(silver_total - daily_total) < 1 else '❌ MISMATCH'}")
-print("=" * 50)
+# MAGIC %sql
+# MAGIC SHOW TABLES LIKE 'fact_*';
 
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## ✅ Gold Layer Complete
+# MAGIC ## ✅ Star Schema Complete
 # MAGIC
 # MAGIC **What you built:**
-# MAGIC - `gold_sales_by_region` — revenue, orders, avg order value, revenue share % per region
-# MAGIC - `gold_sales_by_product` — revenue, units sold, rank per product/category
-# MAGIC - `gold_daily_revenue` — daily revenue trend with 7-day rolling average
 # MAGIC
-# MAGIC **Why Gold uses `overwrite` but Bronze/Silver use `append`:**
-# MAGIC Bronze and Silver are *historical records* — every batch is added.
-# MAGIC Gold is a *current snapshot* — it's always recomputed from the full Silver dataset.
-# MAGIC Running Gold twice gives the same result (idempotent), which is the correct behaviour.
+# MAGIC | Table | Type | Rows | Description |
+# MAGIC |---|---|---|---|
+# MAGIC | `dim_date` | Dimension | ~30 | Calendar attributes for each day in the data |
+# MAGIC | `dim_customer` | Dimension | ~3,500 | Unique customers (SCD Type 1, latest version) |
+# MAGIC | `dim_product` | Dimension | 15 | Products with surrogate keys + category |
+# MAGIC | `dim_region` | Dimension | 5 | Regions with surrogate keys |
+# MAGIC | `fact_orders` | Fact | = Silver | One row per transaction, FK refs to all dims |
 # MAGIC
-# MAGIC **Next:** Run `04_dashboard` to visualise these Gold tables.
+# MAGIC **Why `overwrite` for all Gold tables?**
+# MAGIC The Gold dimensional model is always a *full rebuild* from Silver. Dimensions use
+# MAGIC SCD Type 1 (overwrite with latest). The fact table is rebuilt to match whatever Silver
+# MAGIC contains. In production you would use `MERGE INTO` (upserts) for incremental loads,
+# MAGIC but for a batch learning pipeline, full overwrite is correct and simpler.
+# MAGIC
+# MAGIC **Next:** Run `04_semantic_layer` to build the KPI views on top of this schema.
+

@@ -3,203 +3,106 @@
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC # 04 — Dashboard: E-Commerce Sales Analytics
+# MAGIC # 05 — Dashboard: E-Commerce Sales Analytics
 # MAGIC
 # MAGIC **What this notebook does:**
-# MAGIC Queries the three Gold Delta tables and renders interactive visualisations using
-# MAGIC Databricks' built-in chart features and the `display()` function.
+# MAGIC Renders interactive visualisations by querying the `vw_kpi_*` semantic layer views.
+# MAGIC All business logic and metric definitions live in the views — this notebook only
+# MAGIC selects, displays, and formats.
 # MAGIC
 # MAGIC **How Databricks visualisations work:**
-# MAGIC When you call `display(dataframe)`, Databricks renders an interactive table below
-# MAGIC the cell. You can click the **chart icon (bar chart symbol)** on that output to
-# MAGIC switch to a chart view. Chart type, axes, and groupings are configured via the UI —
-# MAGIC no extra chart library needed on Community Edition.
+# MAGIC When you call `display(dataframe)` or run a `%sql` cell, Databricks renders an
+# MAGIC interactive table. Click the **chart icon (bar chart symbol)** at the bottom left
+# MAGIC of the output to switch to a chart. Configure axes and chart type in the panel.
 # MAGIC
 # MAGIC **Charts in this dashboard:**
-# MAGIC 1. Revenue by Region — Bar chart
-# MAGIC 2. Top 10 Products by Revenue — Horizontal bar chart
-# MAGIC 3. Revenue by Category — Pie chart
-# MAGIC 4. Daily Revenue Trend + 7-day rolling average — Line chart
-# MAGIC 5. Summary KPI card — Plain text metrics
+# MAGIC 1. Headline KPIs — Summary card
+# MAGIC 2. Revenue by Region — Bar chart
+# MAGIC 3. Revenue Share by Region — Pie chart
+# MAGIC 4. Top 10 Products by Revenue — Horizontal bar chart
+# MAGIC 5. Revenue by Category — Pie chart
+# MAGIC 6. Daily Revenue Trend + 7-day Rolling Average — Line chart
+# MAGIC 7. Order Status Breakdown — Bar chart
 # MAGIC
-# MAGIC ⚠️ **Run `03_gold_aggregation` first** — this notebook only reads, it doesn't build.
+# MAGIC ⚠️ **Run 03_gold_aggregation then 04_semantic_layer first** — this notebook only reads.
 
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Step 1: Verify Gold Tables Exist
+# MAGIC ## Step 1: Verify Semantic Layer Views Exist
 
 # COMMAND ----------
 
 from pyspark.sql import functions as F
 
-GOLD_REGION_TABLE  = "gold_sales_by_region"
-GOLD_PRODUCT_TABLE = "gold_sales_by_product"
-GOLD_DAILY_TABLE   = "gold_daily_revenue"
-SILVER_TABLE_NAME  = "silver_transactions"
+views = [
+    "vw_kpi_sales_by_region",
+    "vw_kpi_sales_by_product",
+    "vw_kpi_sales_by_category",
+    "vw_kpi_daily_revenue",
+    "vw_kpi_order_status",
+    "vw_kpi_summary",
+]
 
-# Confirm all tables are accessible before running the dashboard
-for table in [GOLD_REGION_TABLE, GOLD_PRODUCT_TABLE, GOLD_DAILY_TABLE, SILVER_TABLE_NAME]:
+print("Checking semantic layer views:")
+all_ok = True
+for view in views:
     try:
-        count = spark.read.table(table).count()
-        print(f"  ✅  {table:30s} — {count} rows")
-    except Exception as e:
-        print(f"  ❌  {table:30s} — NOT FOUND. Run 03_gold_aggregation first.")
+        spark.sql(f"SELECT 1 FROM {view} LIMIT 1").collect()
+        print(f"  ✅  {view}")
+    except Exception:
+        print(f"  ❌  {view} — NOT FOUND. Run 04_semantic_layer first.")
+        all_ok = False
+
+if all_ok:
+    print("\nAll views ready. Proceed to run dashboard cells.")
 
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Step 2: Summary KPI Metrics
+# MAGIC ## Chart 1: Headline KPI Summary Card
 # MAGIC
-# MAGIC Before any charts, print a text summary card with the headline numbers.
-# MAGIC This is the equivalent of the "executive summary" row at the top of a BI dashboard.
+# MAGIC A single-row summary of the pipeline's key numbers.
+# MAGIC Run this cell — it prints a formatted text card, no chart configuration needed.
 
 # COMMAND ----------
 
-df_region  = spark.read.table(GOLD_REGION_TABLE)
-df_product = spark.read.table(GOLD_PRODUCT_TABLE)
-df_daily   = spark.read.table(GOLD_DAILY_TABLE)
-df_silver  = spark.read.table(SILVER_TABLE_NAME)
+row = spark.sql("SELECT * FROM vw_kpi_summary").collect()[0]
 
-# Aggregate summary numbers
-total_revenue  = df_region.agg(F.sum("total_revenue")).collect()[0][0]
-total_orders   = df_region.agg(F.sum("order_count")).collect()[0][0]
-avg_order_val  = round(total_revenue / total_orders, 2) if total_orders else 0
-total_products = df_product.count()
-date_range     = df_daily.agg(
-    F.min("order_date").alias("from_date"),
-    F.max("order_date").alias("to_date")
-).collect()[0]
-
-# Quarantine rate
-total_bronze = spark.sql("SELECT COUNT(*) FROM bronze_transactions").collect()[0][0]
-total_silver_rows = df_silver.count()
-pass_rate = round((total_silver_rows / total_bronze) * 100, 1) if total_bronze else 0
-
-print("=" * 52)
-print("   E-COMMERCE PIPELINE — DASHBOARD SUMMARY")
-print("=" * 52)
-print(f"   Total Revenue       : ${total_revenue:>12,.2f}")
-print(f"   Total Orders        : {total_orders:>13,}")
-print(f"   Avg Order Value     : ${avg_order_val:>12,.2f}")
-print(f"   Products Tracked    : {total_products:>13}")
-print(f"   Date Range          : {date_range['from_date']} → {date_range['to_date']}")
-print(f"   Data Quality (pass) : {pass_rate:>12}%")
-print("=" * 52)
+print("=" * 56)
+print("   E-COMMERCE PIPELINE — HEADLINE KPIs")
+print("=" * 56)
+print(f"   Total Revenue       : ${row['total_revenue']:>13,.2f}")
+print(f"   Total Orders        : {row['total_orders']:>14,}")
+print(f"   Avg Order Value     : ${row['avg_order_value']:>13,.2f}")
+print(f"   Unique Customers    : {row['unique_customers']:>14,}")
+print(f"   Unique Products     : {row['unique_products']:>14,}")
+print(f"   Date Range          : {row['first_order_date']} → {row['last_order_date']}")
+print(f"   Days of Data        : {row['days_of_data']:>14}")
+print("=" * 56)
 
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Chart 1: Revenue by Region — Bar Chart
+# MAGIC ## Chart 2: Revenue by Region — Bar Chart
 # MAGIC
-# MAGIC **How to turn this into a bar chart in Databricks:**
-# MAGIC 1. Run this cell — you'll see a table output
-# MAGIC 2. Click the **chart icon** (bar chart symbol) at the bottom left of the output
-# MAGIC 3. In the chart settings panel on the right:
-# MAGIC    - Chart type: **Bar**
-# MAGIC    - X axis: `region`
-# MAGIC    - Y axis: `total_revenue`
-# MAGIC    - Group by: (leave empty)
-# MAGIC 4. Click **Apply** — the bar chart appears
-
-# COMMAND ----------
-
-display(
-    spark.read.table(GOLD_REGION_TABLE)
-    .select("region", "total_revenue", "order_count", "avg_order_value", "revenue_share_pct")
-    .orderBy(F.col("total_revenue").desc())
-)
-
-# COMMAND ----------
-
-# MAGIC %md
-# MAGIC ## Chart 2: Top 10 Products by Revenue — Bar Chart
-# MAGIC
-# MAGIC **Chart settings:**
+# MAGIC **Chart settings (click the chart icon after running):**
 # MAGIC - Chart type: **Bar**
-# MAGIC - X axis: `product`
+# MAGIC - X axis: `region`
 # MAGIC - Y axis: `total_revenue`
-# MAGIC - Check "Horizontal" to make it a horizontal bar chart (easier to read product names)
+# MAGIC - Click **Apply**
 
 # COMMAND ----------
 
-display(
-    spark.read.table(GOLD_PRODUCT_TABLE)
-    .filter(F.col("revenue_rank") <= 10)  # Top 10 only
-    .select("revenue_rank", "product", "category", "total_revenue", "units_sold")
-    .orderBy("revenue_rank")
-)
-
-# COMMAND ----------
-
-# MAGIC %md
-# MAGIC ## Chart 3: Revenue by Category — Pie Chart
-# MAGIC
-# MAGIC **Chart settings:**
-# MAGIC - Chart type: **Pie**
-# MAGIC - Keys: `category`
-# MAGIC - Values: `total_revenue`
-
-# COMMAND ----------
-
-display(
-    spark.read.table(GOLD_PRODUCT_TABLE)
-    .groupBy("category")
-    .agg(F.round(F.sum("total_revenue"), 2).alias("total_revenue"))
-    .orderBy(F.col("total_revenue").desc())
-)
+# MAGIC %sql
+# MAGIC SELECT region, total_revenue, order_count, avg_order_value, revenue_share_pct
+# MAGIC FROM vw_kpi_sales_by_region
+# MAGIC ORDER BY total_revenue DESC
 
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Chart 4: Daily Revenue Trend — Line Chart
-# MAGIC
-# MAGIC This shows both the raw daily revenue and the 7-day rolling average on the same chart.
-# MAGIC The rolling average smooths out day-to-day volatility to reveal the underlying trend.
-# MAGIC
-# MAGIC **Chart settings:**
-# MAGIC - Chart type: **Line**
-# MAGIC - X axis: `order_date`
-# MAGIC - Y axis: `daily_revenue` AND `rolling_7d_avg` (add both)
-# MAGIC - This gives you two lines — actual vs smoothed trend
-
-# COMMAND ----------
-
-display(
-    spark.read.table(GOLD_DAILY_TABLE)
-    .select("order_date", "daily_revenue", "rolling_7d_avg", "order_count")
-    .orderBy("order_date")
-)
-
-# COMMAND ----------
-
-# MAGIC %md
-# MAGIC ## Chart 5: Order Volume by Status — Bar Chart
-# MAGIC
-# MAGIC Shows the breakdown of completed vs returned vs pending orders.
-# MAGIC High return rates might indicate product quality issues.
-# MAGIC
-# MAGIC **Chart settings:**
-# MAGIC - Chart type: **Bar**
-# MAGIC - X axis: `status`
-# MAGIC - Y axis: `order_count`
-
-# COMMAND ----------
-
-display(
-    df_silver
-    .groupBy("status")
-    .agg(
-        F.count("order_id").alias("order_count"),
-        F.round(F.sum(F.col("price") * F.col("quantity")), 2).alias("revenue")
-    )
-    .orderBy(F.col("order_count").desc())
-)
-
-# COMMAND ----------
-
-# MAGIC %md
-# MAGIC ## Chart 6: Revenue Share % by Region — Pie Chart
+# MAGIC ## Chart 3: Revenue Share by Region — Pie Chart
 # MAGIC
 # MAGIC **Chart settings:**
 # MAGIC - Chart type: **Pie**
@@ -208,66 +111,130 @@ display(
 
 # COMMAND ----------
 
-display(
-    spark.read.table(GOLD_REGION_TABLE)
-    .select("region", "revenue_share_pct")
-    .orderBy(F.col("revenue_share_pct").desc())
-)
+# MAGIC %sql
+# MAGIC SELECT region, revenue_share_pct
+# MAGIC FROM vw_kpi_sales_by_region
+# MAGIC ORDER BY revenue_share_pct DESC
 
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## SQL Queries — Alternative Way to Query Gold Tables
+# MAGIC ## Chart 4: Top 10 Products by Revenue — Horizontal Bar Chart
 # MAGIC
-# MAGIC Because the Gold tables are registered in the Hive metastore, you can also query
-# MAGIC them directly with `%sql` cells — no Python needed. This is useful for ad-hoc
-# MAGIC analysis and is closer to how BI tools like Tableau or Power BI would query them.
+# MAGIC **Chart settings:**
+# MAGIC - Chart type: **Bar** → check **Horizontal**
+# MAGIC - X axis: `product`
+# MAGIC - Y axis: `total_revenue`
 
 # COMMAND ----------
 
 # MAGIC %sql
-# MAGIC -- Top 5 regions by revenue
-# MAGIC SELECT region, total_revenue, order_count, revenue_share_pct
-# MAGIC FROM gold_sales_by_region
-# MAGIC ORDER BY total_revenue DESC
-
-# COMMAND ----------
-
-# MAGIC %sql
-# MAGIC -- Top 10 products
-# MAGIC SELECT revenue_rank, product, category, total_revenue, units_sold
-# MAGIC FROM gold_sales_by_product
+# MAGIC SELECT revenue_rank, product, category, total_revenue, units_sold, avg_unit_price
+# MAGIC FROM vw_kpi_sales_by_product
 # MAGIC WHERE revenue_rank <= 10
 # MAGIC ORDER BY revenue_rank
 
 # COMMAND ----------
 
+# MAGIC %md
+# MAGIC ## Chart 5: Revenue by Category — Pie Chart
+# MAGIC
+# MAGIC **Chart settings:**
+# MAGIC - Chart type: **Pie**
+# MAGIC - Keys: `category`
+# MAGIC - Values: `total_revenue`
+
+# COMMAND ----------
+
 # MAGIC %sql
-# MAGIC -- Daily revenue for the last 7 days
-# MAGIC SELECT order_date, daily_revenue, rolling_7d_avg
-# MAGIC FROM gold_daily_revenue
-# MAGIC ORDER BY order_date DESC
-# MAGIC LIMIT 7
+# MAGIC SELECT category, total_revenue, units_sold, order_count, product_count, revenue_share_pct
+# MAGIC FROM vw_kpi_sales_by_category
+# MAGIC ORDER BY total_revenue DESC
 
 # COMMAND ----------
 
 # MAGIC %md
+# MAGIC ## Chart 6: Daily Revenue Trend + 7-day Rolling Average — Line Chart
+# MAGIC
+# MAGIC **Chart settings:**
+# MAGIC - Chart type: **Line**
+# MAGIC - X axis: `order_date`
+# MAGIC - Y axis: add both `daily_revenue` AND `rolling_7d_avg`
+# MAGIC - This renders two lines — actual daily vs smoothed trend
+
+# COMMAND ----------
+
+# MAGIC %sql
+# MAGIC SELECT order_date, day_name, is_weekend, daily_revenue, rolling_7d_avg, order_count
+# MAGIC FROM vw_kpi_daily_revenue
+# MAGIC ORDER BY order_date
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## Chart 7: Order Status Breakdown — Bar Chart
+# MAGIC
+# MAGIC **Chart settings:**
+# MAGIC - Chart type: **Bar**
+# MAGIC - X axis: `status`
+# MAGIC - Y axis: `order_count`
+# MAGIC
+# MAGIC A high `returned` percentage relative to `completed` is a business red flag.
+
+# COMMAND ----------
+
+# MAGIC %sql
+# MAGIC SELECT status, order_count, total_revenue, avg_order_value, pct_of_orders
+# MAGIC FROM vw_kpi_order_status
+# MAGIC ORDER BY order_count DESC
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## Bonus: Weekend vs Weekday Revenue
+# MAGIC
+# MAGIC Uses the `is_weekend` flag from `dim_date` — available because we built a proper
+# MAGIC date dimension. This query would require a `DAYOFWEEK()` call on every row without the dim.
+
+# COMMAND ----------
+
+# MAGIC %sql
+# MAGIC SELECT
+# MAGIC   CASE WHEN is_weekend THEN 'Weekend' ELSE 'Weekday' END AS day_type,
+# MAGIC   COUNT(order_date)               AS num_days,
+# MAGIC   ROUND(SUM(daily_revenue), 2)    AS total_revenue,
+# MAGIC   ROUND(AVG(daily_revenue), 2)    AS avg_daily_revenue,
+# MAGIC   SUM(order_count)                AS total_orders
+# MAGIC FROM vw_kpi_daily_revenue
+# MAGIC GROUP BY is_weekend
+# MAGIC ORDER BY is_weekend
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## How to Save as a Databricks Dashboard
+# MAGIC
+# MAGIC 1. Notebook toolbar → **View** → **+ New Dashboard**
+# MAGIC 2. Drag any cell outputs (charts) onto the dashboard canvas
+# MAGIC 3. Resize and arrange
+# MAGIC 4. Click **Present** for full-screen — take a screenshot for the blog
+# MAGIC
 # MAGIC ## ✅ Dashboard Complete
 # MAGIC
-# MAGIC **What you built:**
-# MAGIC - KPI summary card (revenue, orders, avg order value, data quality %)
-# MAGIC - Bar chart: Revenue by region
-# MAGIC - Bar chart: Top 10 products by revenue
-# MAGIC - Pie chart: Revenue by category
-# MAGIC - Line chart: Daily revenue trend + 7-day rolling average
-# MAGIC - Bar chart: Order volume by status
-# MAGIC - Pie chart: Regional revenue share
-# MAGIC - SQL cells for ad-hoc querying
+# MAGIC **Full pipeline summary:**
 # MAGIC
-# MAGIC **How to save charts as a Databricks Dashboard:**
-# MAGIC 1. In the notebook toolbar, click **View** → **+ New Dashboard**
-# MAGIC 2. Drag any cell outputs onto the dashboard canvas
-# MAGIC 3. Resize and arrange as you like
-# MAGIC 4. Click **Present** to view it in full screen
-# MAGIC
-# MAGIC **Next:** Day 5 — hardening (error handling, scheduling, README, blog)
+# MAGIC ```
+# MAGIC AWS Lambda (Faker)  →  API Gateway
+# MAGIC         ↓
+# MAGIC   01_bronze_ingestion      → bronze_transactions (raw, append)
+# MAGIC         ↓
+# MAGIC   02_silver_transformation → silver_transactions (clean, deduped, PII-safe)
+# MAGIC                            → silver_quarantine  (bad records)
+# MAGIC         ↓
+# MAGIC   03_gold_aggregation      → dim_date, dim_customer, dim_product, dim_region
+# MAGIC                            → fact_orders (star schema)
+# MAGIC         ↓
+# MAGIC   04_semantic_layer        → vw_kpi_* (SQL views, semantic layer)
+# MAGIC         ↓
+# MAGIC   05_dashboard             → Charts & KPI cards
+# MAGIC ```
