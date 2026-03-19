@@ -43,20 +43,20 @@ from pyspark.sql.types import (
     StringType, IntegerType, DoubleType, TimestampType
 )
 
-# Source — the Bronze table we wrote in the previous notebook
-BRONZE_TABLE_PATH  = "/delta/bronze/transactions"
+# Source — the Bronze managed table we wrote in the previous notebook
+BRONZE_TABLE_NAME     = "bronze_transactions"
 
-# Destinations — Silver (clean) and Quarantine (bad records)
-SILVER_TABLE_PATH      = "/delta/silver/transactions"
-QUARANTINE_TABLE_PATH  = "/delta/silver/_quarantine"
+# Destinations — Silver (clean) and Quarantine (bad records) as managed tables
+SILVER_TABLE_NAME     = "silver_transactions"
+QUARANTINE_TABLE_NAME = "silver_quarantine"
 
 # The timestamp format that the Lambda function produces for valid records
 TIMESTAMP_FORMAT = "yyyy-MM-dd'T'HH:mm:ss"
 
 print("Config loaded.")
-print(f"  Source  : dbfs:{BRONZE_TABLE_PATH}")
-print(f"  Target  : dbfs:{SILVER_TABLE_PATH}")
-print(f"  Quarantine: dbfs:{QUARANTINE_TABLE_PATH}")
+print(f"  Source     : {BRONZE_TABLE_NAME}")
+print(f"  Target     : {SILVER_TABLE_NAME}")
+print(f"  Quarantine : {QUARANTINE_TABLE_NAME}")
 
 # COMMAND ----------
 
@@ -69,7 +69,7 @@ print(f"  Quarantine: dbfs:{QUARANTINE_TABLE_PATH}")
 
 # COMMAND ----------
 
-df_bronze = spark.read.format("delta").load(BRONZE_TABLE_PATH)
+df_bronze = spark.read.table(BRONZE_TABLE_NAME)
 
 print(f"Bronze row count: {df_bronze.count()}")
 print("\nSchema:")
@@ -309,20 +309,24 @@ df_quarantine_final = df_quarantine.withColumn(
     .write
     .format("delta")
     .mode("append")
-    .save(QUARANTINE_TABLE_PATH)
+    .saveAsTable(QUARANTINE_TABLE_NAME)   # managed table — no DBFS root needed
 )
 
 print(f"Quarantine table written: {df_quarantine_final.count()} records")
-print(f"Path: dbfs:{QUARANTINE_TABLE_PATH}")
+print(f"Table: {QUARANTINE_TABLE_NAME}")
 
 # COMMAND ----------
 
 # MAGIC %md
 # MAGIC ## Step 9: Write the Silver Table
 # MAGIC
-# MAGIC Silver uses `mode("append")` just like Bronze, but we also set `mergeSchema=False`
-# MAGIC to enforce schema stability — any attempts to write columns that don't match the
-# MAGIC Silver schema will fail loudly instead of silently drifting the schema.
+# MAGIC Silver uses `mode("append")` just like Bronze. We use `saveAsTable()` to write a
+# MAGIC managed Delta table registered in the Hive metastore — the same approach as Bronze.
+# MAGIC
+# MAGIC **Schema enforcement note:** On the first run, the table is created with the Silver
+# MAGIC schema. On subsequent runs, `saveAsTable` with `append` enforces that the incoming
+# MAGIC DataFrame matches the existing table schema — mismatches will raise an error,
+# MAGIC which is exactly what we want (fail loud, not silent data corruption).
 
 # COMMAND ----------
 
@@ -330,13 +334,12 @@ print(f"Path: dbfs:{QUARANTINE_TABLE_PATH}")
     df_anonymized
     .write
     .format("delta")
-    .mode("append")
-    .option("mergeSchema", "false")  # strict schema — no silent drift allowed
-    .save(SILVER_TABLE_PATH)
+    .mode("append")                      # incremental — never overwrite Silver
+    .saveAsTable(SILVER_TABLE_NAME)      # managed table — no DBFS root needed
 )
 
 print(f"Silver table written: {df_anonymized.count()} records")
-print(f"Path: dbfs:{SILVER_TABLE_PATH}")
+print(f"Table: {SILVER_TABLE_NAME}")
 
 # COMMAND ----------
 
@@ -349,8 +352,8 @@ print(f"Path: dbfs:{SILVER_TABLE_PATH}")
 # COMMAND ----------
 
 # Read both tables for the report
-df_silver_all      = spark.read.format("delta").load(SILVER_TABLE_PATH)
-df_quarantine_all  = spark.read.format("delta").load(QUARANTINE_TABLE_PATH)
+df_silver_all      = spark.read.table(SILVER_TABLE_NAME)
+df_quarantine_all  = spark.read.table(QUARANTINE_TABLE_NAME)
 
 total_bronze     = df_bronze.count()
 total_silver     = df_silver_all.count()

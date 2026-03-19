@@ -29,7 +29,10 @@
 # MAGIC
 # MAGIC We define all variables at the top of the notebook so they're easy to find and change.
 # MAGIC `API_ENDPOINT` — the URL Terraform deployed for us.
-# MAGIC `BRONZE_TABLE_PATH` — where on DBFS (Databricks File System) the Delta table will live.
+# MAGIC `BRONZE_TABLE_NAME` — the name for the managed Delta table in the Hive metastore.
+# MAGIC Using a table name (via `saveAsTable`) instead of a raw DBFS path is the recommended
+# MAGIC Databricks approach — it avoids DBFS root permission issues and lets you query the
+# MAGIC table by name in SQL cells from any notebook.
 # MAGIC `BATCH_SIZE` — how many records to pull per run (simulate a batch load).
 
 # COMMAND ----------
@@ -47,8 +50,9 @@ from pyspark.sql.types import (
 # ── Update this with your API Gateway URL ──────────────────────────────────────
 API_ENDPOINT = "https://0qxsqkh6ig.execute-api.us-east-1.amazonaws.com/transactions"
 
-# Delta table path on DBFS — think of this like a folder on disk inside Databricks
-BRONZE_TABLE_PATH = "/delta/bronze/transactions"
+# Managed Delta table name — stored in the Hive metastore, not a raw DBFS path.
+# This avoids the "Public DBFS root is disabled" error in Databricks workspaces.
+BRONZE_TABLE_NAME = "bronze_transactions"
 
 # How many records to pull per run — increase this for load testing later
 BATCH_SIZE = 500
@@ -56,9 +60,9 @@ BATCH_SIZE = 500
 # A unique ID for this run — useful for debugging which batch a record came from
 BATCH_ID = str(uuid.uuid4())
 
-print(f"Batch ID : {BATCH_ID}")
-print(f"Batch size: {BATCH_SIZE} records")
-print(f"Target path : dbfs:{BRONZE_TABLE_PATH}")
+print(f"Batch ID    : {BATCH_ID}")
+print(f"Batch size  : {BATCH_SIZE} records")
+print(f"Target table: {BRONZE_TABLE_NAME}")
 
 # COMMAND ----------
 
@@ -209,6 +213,12 @@ print(df_bronze.columns)
 # MAGIC - `append` — adds new records to the table (what we want for incremental loads)
 # MAGIC - `overwrite` — deletes all existing data and replaces it (destructive — don't use for Bronze)
 # MAGIC
+# MAGIC **`saveAsTable(name)` vs `.save(path)`:**
+# MAGIC - `saveAsTable` writes a *managed table* registered in the Hive metastore. Databricks
+# MAGIC   handles the storage location automatically. This is the recommended approach because
+# MAGIC   it avoids DBFS root permission restrictions and makes the table queryable by name.
+# MAGIC - `.save(path)` writes to a raw DBFS path — blocked in most Databricks workspaces.
+# MAGIC
 # MAGIC ⚠️ **Pitfall:** The first time you run this, the table doesn't exist yet. Delta handles
 # MAGIC this gracefully — it creates the table automatically on the first `append` write.
 
@@ -217,12 +227,12 @@ print(df_bronze.columns)
 (
     df_bronze
     .write
-    .format("delta")           # use Delta Lake format (not plain Parquet or CSV)
-    .mode("append")            # add to existing data, don't replace it
-    .save(BRONZE_TABLE_PATH)   # path on DBFS where the Delta table lives
+    .format("delta")                  # use Delta Lake format (not plain Parquet or CSV)
+    .mode("append")                   # add to existing data, don't replace it
+    .saveAsTable(BRONZE_TABLE_NAME)   # register as a managed table in the Hive metastore
 )
 
-print(f"Write complete. Data saved to: dbfs:{BRONZE_TABLE_PATH}")
+print(f"Write complete. Table: {BRONZE_TABLE_NAME}")
 
 # COMMAND ----------
 
@@ -235,8 +245,8 @@ print(f"Write complete. Data saved to: dbfs:{BRONZE_TABLE_PATH}")
 
 # COMMAND ----------
 
-# Read back what we just wrote
-df_check = spark.read.format("delta").load(BRONZE_TABLE_PATH)
+# Read back what we just wrote — spark.read.table() reads a managed table by name
+df_check = spark.read.table(BRONZE_TABLE_NAME)
 
 total_rows = df_check.count()
 print(f"Total rows in Bronze table: {total_rows}")
@@ -255,20 +265,24 @@ print("Batches in Bronze table (distinct _batch_id + _ingested_at):")
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Step 8: Optional — Inspect the Delta Log
+# MAGIC ## Step 8: Optional — Inspect Table Details
 # MAGIC
-# MAGIC Delta Lake writes a transaction log to `_delta_log/` alongside the Parquet files.
-# MAGIC You can browse it in DBFS to see every commit.
+# MAGIC With managed tables you can use SQL commands to inspect the table instead of
+# MAGIC browsing DBFS directly. `DESCRIBE DETAIL` shows the storage location, schema,
+# MAGIC number of files, and Delta table properties.
 # MAGIC
-# MAGIC In Databricks: go to **Data** (left sidebar) → **DBFS** → navigate to `/delta/bronze/transactions/`
-# MAGIC You should see:
-# MAGIC - One or more `.parquet` files (the actual data)
-# MAGIC - A `_delta_log/` folder with `.json` files (the transaction log)
+# MAGIC You can also browse the storage path via:
+# MAGIC **Catalog** (left sidebar) → default → Tables → bronze_transactions
 
 # COMMAND ----------
 
-# List the files in the Bronze table directory
-display(dbutils.fs.ls(BRONZE_TABLE_PATH))
+# Show table metadata: storage location, size, number of files, Delta version
+display(spark.sql(f"DESCRIBE DETAIL {BRONZE_TABLE_NAME}"))
+
+# COMMAND ----------
+
+# Show Delta transaction history — one entry per write operation
+display(spark.sql(f"DESCRIBE HISTORY {BRONZE_TABLE_NAME}"))
 
 # COMMAND ----------
 
