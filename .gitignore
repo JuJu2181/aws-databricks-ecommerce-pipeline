@@ -60,3 +60,7 @@ Thumbs.db
 # Databricks
 # =========================
 .databricks/
+
+
+#documentation
+docs/blog_outline.md
