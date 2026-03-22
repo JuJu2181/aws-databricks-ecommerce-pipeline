@@ -270,7 +270,6 @@ pytest test_lambda_handler.py -v
 ## Pipeline Build Log
 
 Day-by-day notes are in [docs/implementation_log.md](docs/implementation_log.md).
-Blog post outline is in [docs/blog_outline.md](docs/blog_outline.md).
 
 ---
 
