@@ -37,6 +37,7 @@
 
 # COMMAND ----------
 
+import time
 import uuid
 import requests
 from datetime import datetime
@@ -74,6 +75,12 @@ print(f"Target table: {BRONZE_TABLE_NAME}")
 # MAGIC Python's standard library and installable packages. `requests` is pre-installed on
 # MAGIC Databricks clusters, so no `%pip install` needed here.
 # MAGIC
+# MAGIC **Production hardening: retry with exponential backoff**
+# MAGIC Lambda functions can cold-start (first invocation after idle takes 1–3 s extra).
+# MAGIC Rather than letting a single transient error fail the entire pipeline run, we retry
+# MAGIC up to 3 times with wait intervals of 2 s → 4 s → 8 s before raising a hard failure.
+# MAGIC This pattern is standard in any production data pipeline.
+# MAGIC
 # MAGIC **What the API returns:**
 # MAGIC ```json
 # MAGIC {
@@ -83,24 +90,44 @@ print(f"Target table: {BRONZE_TABLE_NAME}")
 # MAGIC }
 # MAGIC ```
 # MAGIC We only need the `transactions` list for our DataFrame.
+# MAGIC
+# MAGIC **Retry strategy:**
+# MAGIC Lambda can cold-start (first invocation after idle period takes 1–3 s extra).
+# MAGIC We use a simple exponential backoff: wait 2 s, then 4 s, then 8 s, then fail.
+# MAGIC This makes the notebook resilient to transient network blips without hanging forever.
 
 # COMMAND ----------
 
-print(f"Calling API: {API_ENDPOINT}?count={BATCH_SIZE}")
+MAX_RETRIES   = 3
+RETRY_BACKOFF = 2   # seconds — doubles on each attempt (2 → 4 → 8)
 
-response = requests.get(
-    API_ENDPOINT,
-    params={"count": BATCH_SIZE},
-    timeout=30  # fail fast if Lambda is cold-starting
-)
+def fetch_transactions(endpoint: str, count: int) -> dict:
+    """Call the API with exponential-backoff retry. Returns the parsed JSON payload."""
+    last_error = None
+    for attempt in range(1, MAX_RETRIES + 1):
+        try:
+            print(f"Attempt {attempt}/{MAX_RETRIES} — GET {endpoint}?count={count}")
+            resp = requests.get(endpoint, params={"count": count}, timeout=30)
+            resp.raise_for_status()
+            return resp.json()
+        except requests.exceptions.RequestException as exc:
+            last_error = exc
+            if attempt < MAX_RETRIES:
+                wait = RETRY_BACKOFF ** attempt
+                print(f"  ⚠ Attempt {attempt} failed: {exc}. Retrying in {wait}s …")
+                time.sleep(wait)
+            else:
+                print(f"  ✗ All {MAX_RETRIES} attempts failed.")
+    raise RuntimeError(
+        f"API call failed after {MAX_RETRIES} attempts. Last error: {last_error}"
+    )
 
-# HTTP 200 = success; anything else raises an error immediately
-response.raise_for_status()
-
-payload = response.json()
+payload      = fetch_transactions(API_ENDPOINT, BATCH_SIZE)
 transactions = payload["transactions"]
 
-print(f"Records received : {len(transactions)}")
+assert len(transactions) > 0, "API returned 0 transactions — check Lambda logs."
+
+print(f"\nRecords received : {len(transactions)}")
 print(f"API generated at : {payload['generated_at']}")
 print(f"\nSample record (first one):")
 print(transactions[0])
